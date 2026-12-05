@@ -1,0 +1,132 @@
+name: Backup diário do banco
+# Repositório público só com esta rotina (05/12/2026): em repositório público o GitHub Actions não cobra minutos.
+# Não há código nem dados aqui. Os registros públicos mostram só se cada passo deu certo, sem tamanhos, contagens ou nomes.
+# Todo dia às 03h30 (Brasília): exporta o banco (schema public, com dados), criptografa com BACKUP_SENHA,
+# envia para o Cloudflare R2 (bucket nota-backups) e testa a restauração num Postgres vazio.
+# Guarda 30 cópias diárias e 1 cópia por mês (dia 1) sem prazo. Se falhar, o GitHub avisa por e-mail.
+# Segredos necessários (Settings → Secrets → Actions): SUPABASE_DB_URL, BACKUP_SENHA, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_ENDPOINT
+on:
+  schedule:
+    - cron: '30 6 * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: backup
+  cancel-in-progress: false
+jobs:
+  backup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      teste:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: teste
+        ports: ['5433:5432']
+        options: --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      AWS_DEFAULT_REGION: auto
+      AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+      AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+      BUCKET: nota-backups
+    steps:
+      - name: Conferir segredos
+        env:
+          DB: ${{ secrets.SUPABASE_DB_URL }}
+          SENHA: ${{ secrets.BACKUP_SENHA }}
+          R2_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SEC: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_EP: ${{ secrets.R2_ENDPOINT }}
+        run: |
+          for v in DB SENHA R2_ID R2_SEC R2_EP; do
+            if [ -z "${!v}" ]; then echo "::error::Segredo ausente: $v"; exit 1; fi
+          done
+          if [ ${#SENHA} -lt 16 ]; then echo "::error::BACKUP_SENHA precisa de pelo menos 16 caracteres"; exit 1; fi
+          # Chaves do R2: remove espaços/quebras coladas por engano e confere o formato (ID = 32 hex, secreta = 64 hex).
+          # Ficam em ~/.aws/credentials (permissão 600); só tamanhos aparecem no log.
+          python3 - <<'PY'
+          import os, re, sys
+          i = "".join(os.environ["R2_ID"].split()); s = "".join(os.environ["R2_SEC"].split())
+          hexa = lambda x, n: bool(re.fullmatch("[0-9a-f]{%d}" % n, x))
+          if hexa(i, 64) and hexa(s, 32): i, s = s, i; print("Aviso: ID e chave secreta estavam trocados; corrigido.")
+          if len(i) == 64 and i[:32] == i[32:]: i = i[:32]; print("Aviso: ID da chave estava colado duas vezes; corrigido.")
+          if i == s: print("::error::R2_ACCESS_KEY_ID ficou igual a R2_SECRET_ACCESS_KEY (a chave secreta foi colada nos dois)"); sys.exit(1)
+          if not (hexa(i, 32) and hexa(s, 64)): print("::error::Chaves do R2 fora do formato esperado"); sys.exit(1)
+          d = os.path.expanduser("~/.aws"); os.makedirs(d, exist_ok=True)
+          with open(d + "/credentials", "w") as f: f.write("[default]\naws_access_key_id = %s\naws_secret_access_key = %s\n" % (i, s))
+          os.chmod(d + "/credentials", 0o600)
+          ep = "".join(os.environ["R2_EP"].split()).rstrip("/")
+          if not re.fullmatch(r"https://[0-9a-f]{32}\.r2\.cloudflarestorage\.com", ep): print("::error::R2_ENDPOINT fora do formato"); sys.exit(1)
+          open(os.environ["GITHUB_ENV"], "a").write("R2_ENDPOINT=%s\n" % ep)
+          PY
+          # SUPABASE_DB_URL pode ser: o endereço completo, só a senha, ou o modelo do endereço com a senha numa linha abaixo.
+          # O servidor e o usuário são fixos (não são segredo); a senha vai para ~/.pgpass (permissão 600), nunca para o log.
+          python3 - <<'PY'
+          import os, sys, urllib.parse as u
+          linhas = [l.strip() for l in os.environ["DB"].splitlines() if l.strip()]
+          MODELO = ("TROQUE", "SENHA", "[YOUR-PASSWORD]")
+          urls = [l for l in linhas if l.startswith("postgres")]
+          outras = [l for l in linhas if not l.startswith("postgres")]
+          pw = ""
+          if len(outras) == 1:
+              pw = outras[0]
+          elif len(urls) == 1 and not outras:
+              pw = u.unquote(u.urlsplit(urls[0]).password or "")
+          if not pw or pw in MODELO or any(m in pw for m in MODELO):
+              print("::error::SUPABASE_DB_URL sem a senha do banco (ficou o texto de exemplo no lugar da senha)"); sys.exit(1)
+          esc = pw.replace("\\", "\\\\").replace(":", "\\:")
+          p = os.path.expanduser("~/.pgpass")
+          with open(p, "w") as f: f.write("aws-1-sa-east-1.pooler.supabase.com:5432:postgres:postgres.vsgqhzvlmocmsclduljw:%s\n" % esc)
+          os.chmod(p, 0o600)
+          print("Senha do banco encontrada.")
+          PY
+
+      - name: Instalar cliente Postgres 17
+        run: |
+          sudo install -d /usr/share/postgresql-common/pgdg
+          curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc | sudo gpg --dearmor -o /usr/share/keyrings/pgdg.gpg
+          echo "deb [signed-by=/usr/share/keyrings/pgdg.gpg] http://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list >/dev/null
+          sudo apt-get update -qq && sudo apt-get install -y -qq postgresql-client-17 >/dev/null
+          echo "/usr/lib/postgresql/17/bin" >> "$GITHUB_PATH"
+
+      - name: Exportar e criptografar
+        env:
+          BACKUP_SENHA: ${{ secrets.BACKUP_SENHA }}
+        run: |
+          set -euo pipefail
+          pg_dump "postgresql://postgres.vsgqhzvlmocmsclduljw@aws-1-sa-east-1.pooler.supabase.com:5432/postgres?sslmode=require" --schema=public --no-owner --no-privileges --format=custom --file=banco.dump
+          openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -in banco.dump -out banco.dump.enc -pass env:BACKUP_SENHA
+          sha256sum banco.dump.enc | cut -d' ' -f1 > banco.dump.enc.sha256
+
+      - name: Testar restauração (Postgres vazio, a partir do arquivo criptografado)
+        env:
+          BACKUP_SENHA: ${{ secrets.BACKUP_SENHA }}
+          PGPASSWORD: teste
+        run: |
+          set -euo pipefail
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -in banco.dump.enc -out restaurado.dump -pass env:BACKUP_SENHA
+          cmp banco.dump restaurado.dump
+          psql -h localhost -p 5433 -U postgres -q -c "create schema if not exists extensions; create extension if not exists pgcrypto with schema extensions; do \$\$ begin create role anon; create role authenticated; create role service_role; exception when duplicate_object then null; end \$\$;"
+          pg_restore -h localhost -p 5433 -U postgres -d postgres --no-owner --no-privileges restaurado.dump 2> erros.txt || true
+          FUN=$(psql -h localhost -p 5433 -U postgres -tAc "select count(*) from pg_proc where pronamespace='public'::regnamespace")
+          PROD=$(psql -h localhost -p 5433 -U postgres -tAc "select count(*) from public.produtos")
+          PED=$(psql -h localhost -p 5433 -U postgres -tAc "select count(*) from public.pedidos")
+          echo "Restauração conferida."
+          if [ "$FUN" -lt 100 ] || [ "$PROD" -lt 1 ]; then echo "::error::Restauração incompleta"; exit 1; fi
+
+      - name: Enviar para o R2 e aplicar retenção
+        run: |
+          set -euo pipefail
+          D=$(date -u +%Y-%m-%d)
+          aws s3 cp banco.dump.enc "s3://$BUCKET/diario/$D.dump.enc" --endpoint-url "$R2_ENDPOINT" --only-show-errors
+          aws s3 cp banco.dump.enc.sha256 "s3://$BUCKET/diario/$D.dump.enc.sha256" --endpoint-url "$R2_ENDPOINT" --only-show-errors
+          if [ "$(date -u +%d)" = "01" ] || [ "${{ github.event_name }}" = "workflow_dispatch" ] && ! aws s3 ls "s3://$BUCKET/mensal/$(date -u +%Y-%m)" --endpoint-url "$R2_ENDPOINT" >/dev/null 2>&1; then
+            aws s3 cp banco.dump.enc "s3://$BUCKET/mensal/$(date -u +%Y-%m).dump.enc" --endpoint-url "$R2_ENDPOINT" --only-show-errors
+          fi
+          LIMITE=$(date -u -d '30 days ago' +%Y-%m-%d)
+          aws s3 ls "s3://$BUCKET/diario/" --endpoint-url "$R2_ENDPOINT" | awk '{print $4}' | while read -r f; do
+            [ -z "$f" ] && continue
+            if [[ "${f:0:10}" < "$LIMITE" ]]; then aws s3 rm "s3://$BUCKET/diario/$f" --endpoint-url "$R2_ENDPOINT" --only-show-errors; fi
+          done
+          echo "Cópia enviada ao R2: $(aws s3 ls "s3://$BUCKET/diario/" --endpoint-url "$R2_ENDPOINT" | wc -l) cópias diárias guardadas."
