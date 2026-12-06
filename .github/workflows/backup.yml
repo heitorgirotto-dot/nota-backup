@@ -1,6 +1,6 @@
 name: Backup diário do banco
-# Repositório público só com esta rotina (05/12/2026): em repositório público o GitHub Actions não cobra minutos.
-# Não há código nem dados aqui. Os registros públicos mostram só se cada passo deu certo, sem tamanhos, contagens ou nomes.
+# Repositório só com esta rotina. Privado desde 06/12/2026: a rotina consome a cota mensal de minutos do GitHub Actions.
+# Não há código nem dados aqui. Os registros mostram só se cada passo deu certo, sem tamanhos, contagens ou nomes.
 # Todo dia às 03h30 (Brasília): exporta o banco (schema public, com dados), criptografa com BACKUP_SENHA,
 # envia para o Cloudflare R2 (bucket nota-backups) e testa a restauração num Postgres vazio.
 # Guarda 30 cópias diárias e 1 cópia por mês (dia 1) sem prazo. Se falhar, o GitHub avisa por e-mail.
